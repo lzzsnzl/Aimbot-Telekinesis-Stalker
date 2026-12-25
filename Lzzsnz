@@ -1,0 +1,674 @@
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.__StalkerTeleAimCleanup) == "function" then
+	pcall(env.__StalkerTeleAimCleanup)
+end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Stats = game:GetService("Stats")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+
+local clock = os.clock
+local clamp = math.clamp
+local exp = math.exp
+local min = math.min
+local max = math.max
+local sqrt = math.sqrt
+local huge = math.huge
+
+local V3_ZERO = Vector3.zero
+local FLAT = Vector3.new(1, 0, 1)
+local AIM_OFFSET = Vector3.new(0, 0.5, 0)
+local FALLBACK_OFFSET = Vector3.new(0, 8, 0)
+
+local alive = true
+local restores = {}
+local velTracker = {}
+
+local actorsMod = nil
+local pingItem = nil
+local cachedPing = 0.06
+local nextPingAt = 0
+
+local cachedPF = nil
+local cachedSF = nil
+local filteredPF = nil
+
+local lastActor = nil
+local lastBoulderPos = nil
+local lastTargetPos = nil
+local lastThrowPathAt = 0
+local lastCalcAt = 0
+local nextPruneAt = 0
+local lockedTargetRoot = nil
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.RespectCanCollide = true
+rayParams.IgnoreWater = true
+pcall(function()
+	rayParams.CollisionGroup = "Killers"
+end)
+
+local function getFolders()
+	if not cachedPF or not cachedPF.Parent then
+		cachedPF = Workspace:FindFirstChild("Players")
+		cachedSF = nil
+	end
+	if cachedPF and (not cachedSF or not cachedSF.Parent) then
+		cachedSF = cachedPF:FindFirstChild("Survivors")
+	end
+	if cachedPF and filteredPF ~= cachedPF then
+		filteredPF = cachedPF
+		rayParams.FilterDescendantsInstances = { cachedPF }
+	end
+	return cachedPF, cachedSF
+end
+
+local function getStalkerActor()
+	if not actorsMod then
+		local m = ReplicatedStorage:FindFirstChild("Modules")
+		m = m and m:FindFirstChild("Gameplay")
+		m = m and m:FindFirstChild("Actors")
+		if m and m:IsA("ModuleScript") then
+			local ok, mod = pcall(require, m)
+			if ok and type(mod) == "table" then
+				actorsMod = mod
+			end
+		end
+	end
+
+	local cur = actorsMod and actorsMod.CurrentActors
+	if type(cur) ~= "table" then
+		return lastActor
+	end
+
+	local char = LocalPlayer.Character
+	local a = cur[LocalPlayer] or (char and cur[char])
+	if type(a) == "table" and not a.IsDestroyed and a.ActorName == "Stalker" then
+		return a
+	end
+
+	for _, v in pairs(cur) do
+		if type(v) == "table" and not v.IsDestroyed and v.ActorName == "Stalker" and (v.Player == LocalPlayer or v.Rig == char) then
+			return v
+		end
+	end
+
+	return lastActor
+end
+
+local function isHoldingBoulder()
+	if lastBoulderPos ~= nil and (clock() - lastThrowPathAt) < 0.6 then
+		return true
+	end
+	local actor = getStalkerActor()
+	local boulders = actor and actor.State and actor.State.Boulders
+	return type(boulders) == "table" and next(boulders) ~= nil
+end
+
+local function getActiveBoulderPos(actor)
+	if lastBoulderPos ~= nil and (clock() - lastThrowPathAt) < 0.6 then
+		return lastBoulderPos
+	end
+
+	local boulders = actor and actor.State and actor.State.Boulders
+	if type(boulders) ~= "table" then
+		return nil
+	end
+
+	for _, b in pairs(boulders) do
+		if type(b) == "table" then
+			if typeof(b.Position) == "Vector3" then
+				return b.Position
+			end
+			if typeof(b.Root) == "Instance" and b.Root:IsA("BasePart") then
+				return b.Root.Position
+			end
+			if typeof(b.Model) == "Instance" then
+				local p = b.Model.PrimaryPart or b.Model:FindFirstChild("Root") or b.Model:FindFirstChildWhichIsA("BasePart", true)
+				if p then
+					return p.Position
+				end
+			end
+		elseif typeof(b) == "Instance" then
+			local p = (b:IsA("BasePart") and b) or b.PrimaryPart or b:FindFirstChild("Root") or b:FindFirstChildWhichIsA("BasePart", true)
+			if p then
+				return p.Position
+			end
+		end
+	end
+
+	if next(boulders) ~= nil then
+		for _, inst in ipairs(Workspace:GetChildren()) do
+			if inst:IsA("Model") and inst.Name == "Boulder" then
+				local p = inst.PrimaryPart or inst:FindFirstChild("Root") or inst:FindFirstChild("ThrowCollider")
+				if p and p:IsA("BasePart") then
+					return p.Position
+				end
+			end
+		end
+
+		local char = LocalPlayer.Character
+		local hrp = char and char:FindFirstChild("HumanoidRootPart")
+		if hrp then
+			return hrp.Position + FALLBACK_OFFSET
+		end
+	end
+
+	return nil
+end
+
+local function getPing(now)
+	if now < nextPingAt then
+		return cachedPing
+	end
+	nextPingAt = now + 0.5
+
+	if not pingItem then
+		local net = Stats:FindFirstChild("Network")
+		local ssi = net and net:FindFirstChild("ServerStatsItem")
+		pingItem = ssi and ssi:FindFirstChild("Data Ping")
+	end
+
+	if pingItem then
+		local ok, val = pcall(pingItem.GetValue, pingItem)
+		if ok and type(val) == "number" and val > 0 then
+			cachedPing = clamp(val * 0.001, 0, 0.25)
+			return cachedPing
+		end
+	end
+
+	return cachedPing
+end
+
+local function hasClearLineOfSight(origin, destination, maxTransparency)
+	local delta = destination - origin
+	local dist = delta.Magnitude
+	if dist < 0.5 then
+		return true
+	end
+
+	local dir = delta / dist
+	local currentOrigin = origin
+	local remaining = dist
+
+	for _ = 1, 5 do
+		local result = Workspace:Raycast(currentOrigin, dir * remaining, rayParams)
+		if not result then
+			return true
+		end
+
+		local hitPart = result.Instance
+		if hitPart and hitPart:IsA("BasePart") and (hitPart.Transparency >= maxTransparency or not hitPart.CanCollide) then
+			local step = (result.Position - currentOrigin).Magnitude + 0.15
+			remaining -= step
+			if remaining <= 0.25 then
+				return true
+			end
+			currentOrigin = result.Position + dir * 0.15
+		else
+			return false
+		end
+	end
+
+	return false
+end
+
+local function isValidSurvivor(model, sf, localChar)
+	if not model or not model:IsA("Model") or model.Parent ~= sf or model == localChar then
+		return nil
+	end
+	if model:GetAttribute("Dead") == true then
+		return nil
+	end
+
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then
+		return nil
+	end
+
+	local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+	if not root or not root:IsA("BasePart") then
+		return nil
+	end
+
+	return root
+end
+
+local function sampleSurvivorMotion(root, now)
+	local tr = velTracker[root]
+	if tr and (now - tr.lastT) < 0.004 then
+		return tr.avgVel, tr.avgAccel, tr.leadScale
+	end
+
+	local rawVel = root.AssemblyLinearVelocity * FLAT
+	local speedNow = rawVel.Magnitude
+	if speedNow > 120 then
+		rawVel = V3_ZERO
+		speedNow = 0
+	end
+
+	if not tr or (now - tr.lastT) > 0.45 then
+		tr = {
+			avgVel = rawVel,
+			avgAccel = V3_ZERO,
+			jukeScore = 0,
+			leadScale = 1.0,
+			lastT = now,
+		}
+		velTracker[root] = tr
+		return rawVel, V3_ZERO, 1.0
+	end
+
+	local dt = clamp(now - tr.lastT, 0.005, 0.1)
+	tr.lastT = now
+
+	local prevAvg = tr.avgVel
+	local rawAccel = (rawVel - prevAvg) / dt
+	local accelMag = rawAccel.Magnitude
+	if accelMag > 85 then
+		rawAccel *= (85 / accelMag)
+	end
+
+	local speedPrev = prevAvg.Magnitude
+	if speedNow > 3.5 and speedPrev > 3.5 then
+		local dot = (rawVel / speedNow):Dot(prevAvg / speedPrev)
+		if dot < 0.45 then
+			tr.jukeScore = min(1.0, tr.jukeScore + (0.65 - dot) * 0.9)
+		else
+			tr.jukeScore = max(0, tr.jukeScore - dt * 1.6)
+		end
+	elseif speedPrev > 8 and speedNow < 2.5 then
+		tr.jukeScore = min(1.0, tr.jukeScore + 0.35)
+	else
+		tr.jukeScore = max(0, tr.jukeScore - dt * 2.0)
+	end
+
+	tr.avgVel = prevAvg:Lerp(rawVel, 1 - exp(-dt * 10))
+	tr.avgAccel = tr.avgAccel:Lerp(rawAccel, 1 - exp(-dt * 6))
+	tr.leadScale = clamp(1.0 - tr.jukeScore * 0.78, 0.18, 1.0)
+
+	return tr.avgVel, tr.avgAccel, tr.leadScale
+end
+
+local function computeSmartPrediction(origin, root, tk, now, maxTransparency)
+	local tPos = root.Position
+	local smoothVel, smoothAccel, leadScale = sampleSurvivorMotion(root, now)
+
+	local v0 = tk.ThrowStartSpeed or 6
+	local acc = tk.ThrowAcceleration or 87.5
+	local vMax = max(tk.ThrowSpeed or 175, 1)
+	local halfPing = getPing(now) * 0.5
+
+	local hasAcc = acc > 0
+	local invAcc = hasAcc and (1 / acc) or 0
+	local invVMax = 1 / vMax
+	local tAcc = hasAcc and max(0, (vMax - v0) * invAcc) or 0
+	local dAcc = hasAcc and (v0 * tAcc + 0.5 * acc * tAcc * tAcc) or 0
+	local v0Sq = v0 * v0
+
+	local pred = tPos
+	for _ = 1, 3 do
+		local dist = (pred - origin).Magnitude
+		local tFlight
+		if not hasAcc then
+			tFlight = dist * invVMax
+		elseif dist <= dAcc then
+			tFlight = (-v0 + sqrt(v0Sq + 2 * acc * dist)) * invAcc
+		else
+			tFlight = tAcc + (dist - dAcc) * invVMax
+		end
+
+		local effT = clamp(tFlight + halfPing, 0, 1.4) * leadScale
+		local accelT = min(effT, 0.35)
+		local accelTerm = smoothAccel * (0.35 * accelT * accelT)
+		local accelTermMag = accelTerm.Magnitude
+		if accelTermMag > 5 then
+			accelTerm *= (5 / accelTermMag)
+		end
+
+		pred = tPos + (smoothVel * effT) + accelTerm
+	end
+
+	local moveDelta = pred - tPos
+	local moveDist = moveDelta.Magnitude
+	if moveDist > 0.5 then
+		local hit = Workspace:Raycast(tPos, moveDelta, rayParams)
+		if hit and hit.Instance and hit.Instance:IsA("BasePart") and hit.Instance.Transparency < maxTransparency then
+			pred = hit.Position - (moveDelta / moveDist) * 1.4
+		end
+	end
+
+	local finalPos = pred - AIM_OFFSET
+	if not hasClearLineOfSight(origin, finalPos, maxTransparency) then
+		local fallbackPos = tPos - AIM_OFFSET
+		if hasClearLineOfSight(origin, fallbackPos, maxTransparency) then
+			return fallbackPos
+		end
+		return nil
+	end
+
+	return finalPos
+end
+
+local function getBestSurvivor(actor, origin)
+	local now = clock()
+	if lastTargetPos and (now - lastCalcAt) < 0.008 and lastBoulderPos then
+		local oDelta = origin - lastBoulderPos
+		if oDelta:Dot(oDelta) < 0.25 then
+			return lastTargetPos
+		end
+	end
+
+	if now >= nextPruneAt then
+		nextPruneAt = now + 5
+		for root in pairs(velTracker) do
+			if not root or not root.Parent then
+				velTracker[root] = nil
+			end
+		end
+	end
+
+	local _, sf = getFolders()
+	if not sf then
+		return nil
+	end
+
+	local cfg = actor and actor.Config
+	local tk = cfg and cfg.Telekinesis or {}
+	local range = tk.ThrowRange or 150
+	local maxTransparency = tk.IgnoreTransparencyAbove or 0.9
+
+	if actor and actor.State and actor.State.StopNightfall ~= nil then
+		local nf = cfg and cfg.Nightfall
+		range *= ((nf and nf.ThrowRangeScale) or 1.75)
+	end
+
+	local rangeSq = range * range
+	local localChar = LocalPlayer.Character
+	local bestRoot, bestScore = nil, huge
+
+	for _, s in ipairs(sf:GetChildren()) do
+		local root = isValidSurvivor(s, sf, localChar)
+		if root then
+			local delta = root.Position - origin
+			local distSq = delta:Dot(delta)
+			if distSq > 0.25 and distSq <= rangeSq then
+				local score = sqrt(distSq)
+				if root == lockedTargetRoot then
+					score -= 12
+				end
+				if score < bestScore and hasClearLineOfSight(origin, root.Position, maxTransparency) then
+					bestScore, bestRoot = score, root
+				end
+			end
+		end
+	end
+
+	if not bestRoot then
+		lockedTargetRoot = nil
+		lastTargetPos = nil
+		return nil
+	end
+
+	local finalPos = computeSmartPrediction(origin, bestRoot, tk, now, maxTransparency)
+	if not finalPos then
+		lockedTargetRoot = nil
+		lastTargetPos = nil
+		return nil
+	end
+
+	lockedTargetRoot = bestRoot
+	lastTargetPos = finalPos
+	lastCalcAt = now
+	return finalPos
+end
+
+local function getCurrentThrowTarget(actor)
+	local a = actor or getStalkerActor()
+	local origin = getActiveBoulderPos(a)
+	if origin then
+		local target = getBestSurvivor(a, origin)
+		if target then
+			return target, origin
+		end
+	end
+	if isHoldingBoulder() and lastTargetPos then
+		return lastTargetPos, lastBoulderPos
+	end
+	return nil, nil
+end
+
+local function getFnName(fn)
+	if type(fn) ~= "function" or typeof(debug) ~= "table" then
+		return nil
+	end
+	if type(debug.info) == "function" then
+		local ok, n = pcall(debug.info, fn, "n")
+		if ok and type(n) == "string" and n ~= "" then
+			return n
+		end
+	end
+	if type(debug.getinfo) == "function" then
+		local ok, info = pcall(debug.getinfo, fn)
+		if ok and type(info) == "table" and type(info.name) == "string" and info.name ~= "" then
+			return info.name
+		end
+	end
+	return nil
+end
+
+local function hookThrowPath(fn)
+	if type(fn) ~= "function" or typeof(hookfunction) ~= "function" then
+		return false
+	end
+	local orig
+	local ok, old = pcall(hookfunction, fn, function(actor, rootPart, boulderPos, ...)
+		if alive and typeof(boulderPos) == "Vector3" then
+			lastActor = actor
+			lastBoulderPos = boulderPos
+			lastThrowPathAt = clock()
+			local target = getBestSurvivor(actor, boulderPos)
+			if target then
+				return target, target, target, true
+			end
+		end
+		return orig(actor, rootPart, boulderPos, ...)
+	end)
+	if ok and type(old) == "function" then
+		orig = old
+		restores[#restores + 1] = function()
+			pcall(hookfunction, fn, old)
+		end
+		return true
+	end
+	return false
+end
+
+local function hookAimRay(fn)
+	if type(fn) ~= "function" or typeof(hookfunction) ~= "function" then
+		return false
+	end
+	local orig
+	local ok, old = pcall(hookfunction, fn, function(actor, rootPart, useMouse, ...)
+		if alive and isHoldingBoulder() then
+			local target, origin = getCurrentThrowTarget(type(actor) == "table" and actor or nil)
+			if target and origin then
+				local dir = target - origin
+				local mag = dir.Magnitude
+				if mag > 0.001 then
+					return origin, dir / mag
+				end
+			end
+		end
+		return orig(actor, rootPart, useMouse, ...)
+	end)
+	if ok and type(old) == "function" then
+		orig = old
+		restores[#restores + 1] = function()
+			pcall(hookfunction, fn, old)
+		end
+		return true
+	end
+	return false
+end
+
+local function setField(t, k, v)
+	local frozen = typeof(table.isfrozen) == "function" and table.isfrozen(t)
+	if frozen and typeof(setreadonly) == "function" then
+		pcall(setreadonly, t, false)
+	end
+	t[k] = v
+	if frozen and typeof(setreadonly) == "function" then
+		pcall(setreadonly, t, true)
+	end
+end
+
+local hookedPath, hookedAim = false, false
+pcall(function()
+	local visited = {}
+	local function scanFn(fn, depth)
+		if (hookedPath and hookedAim) or type(fn) ~= "function" or visited[fn] or depth > 8 then
+			return
+		end
+		visited[fn] = true
+
+		local name = getFnName(fn)
+		if not hookedPath and name == "getThrowPath" then
+			hookedPath = hookThrowPath(fn)
+		elseif not hookedAim and name == "aimRay" then
+			hookedAim = hookAimRay(fn)
+		end
+
+		if typeof(debug) == "table" and type(debug.getupvalues) == "function" then
+			local okU, ups = pcall(debug.getupvalues, fn)
+			if okU and type(ups) == "table" then
+				for _, v in pairs(ups) do
+					if type(v) == "function" then
+						scanFn(v, depth + 1)
+					end
+				end
+			end
+		end
+	end
+
+	local behMod = ReplicatedStorage:FindFirstChild("Assets")
+	behMod = behMod and behMod:FindFirstChild("Killers")
+	behMod = behMod and behMod:FindFirstChild("Stalker")
+	behMod = behMod and behMod:FindFirstChild("Behavior")
+
+	if behMod and behMod:IsA("ModuleScript") then
+		local okB, beh = pcall(require, behMod)
+		if okB and type(beh) == "table" then
+			local tele = type(beh.Abilities) == "table" and beh.Abilities.Telekinesis
+			if type(tele) == "table" then
+				scanFn(tele.ClientCallback, 0)
+				scanFn(tele.Callback, 0)
+			end
+			if type(beh.Owner) == "table" then
+				for _, f in pairs(beh.Owner) do
+					scanFn(f, 0)
+				end
+			end
+			if type(beh.Clients) == "table" then
+				for _, f in pairs(beh.Clients) do
+					scanFn(f, 0)
+				end
+			end
+		end
+	end
+
+	if (not hookedPath or not hookedAim) and typeof(getgc) == "function" then
+		for _, obj in ipairs(getgc(false)) do
+			if type(obj) == "function" then
+				local name = getFnName(obj)
+				if not hookedPath and name == "getThrowPath" then
+					hookedPath = hookThrowPath(obj)
+				elseif not hookedAim and name == "aimRay" then
+					hookedAim = hookAimRay(obj)
+				end
+				if hookedPath and hookedAim then
+					break
+				end
+			end
+		end
+	end
+end)
+
+pcall(function()
+	local n = ReplicatedStorage:FindFirstChild("Modules")
+	n = n and n:FindFirstChild("Network")
+	n = n and n:FindFirstChild("Network")
+	if not (n and n:IsA("ModuleScript")) then
+		return
+	end
+
+	local net = require(n)
+	if type(net) ~= "table" or type(net.FireServerConnection) ~= "function" then
+		return
+	end
+
+	local orig = net.FireServerConnection
+	local function wrapped(a1, a2, a3, a4, a5, ...)
+		if alive and isHoldingBoulder() then
+			local isTele = (a1 == "UseActorAbility" or a2 == "UseActorAbility") and (a3 == "Telekinesis" or a4 == "Telekinesis")
+			local isForce = (type(a1) == "string" and a1:find("ForceThrow", 1, true) ~= nil)
+				or (type(a2) == "string" and a2:find("ForceThrow", 1, true) ~= nil)
+
+			if isTele or isForce then
+				local target = getCurrentThrowTarget(nil)
+				if target then
+					local args = table.pack(a1, a2, a3, a4, a5, ...)
+					for i = 1, args.n do
+						if typeof(args[i]) == "Vector3" then
+							args[i] = target
+						end
+					end
+					return orig(table.unpack(args, 1, args.n))
+				end
+			end
+		end
+		return orig(a1, a2, a3, a4, a5, ...)
+	end
+
+	local hooked = false
+	if typeof(hookfunction) == "function" then
+		local okH, old = pcall(hookfunction, orig, wrapped)
+		if okH and type(old) == "function" then
+			orig, hooked = old, true
+			restores[#restores + 1] = function()
+				pcall(hookfunction, net.FireServerConnection, old)
+			end
+		end
+	end
+
+	if not hooked then
+		setField(net, "FireServerConnection", wrapped)
+		restores[#restores + 1] = function()
+			setField(net, "FireServerConnection", orig)
+		end
+	end
+end)
+
+env.__StalkerTeleAimCleanup = function()
+	alive = false
+	lastActor = nil
+	lastBoulderPos = nil
+	lastTargetPos = nil
+	lastThrowPathAt = 0
+	lastCalcAt = 0
+	nextPruneAt = 0
+	lockedTargetRoot = nil
+	cachedPF = nil
+	cachedSF = nil
+	filteredPF = nil
+	pingItem = nil
+	table.clear(velTracker)
+	for _, fn in ipairs(restores) do
+		pcall(fn)
+	end
+	table.clear(restores)
+end
